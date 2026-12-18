@@ -17,6 +17,7 @@ from openjarvis.memory.store import (
     LocalFactStore,
     _cross_process_lock,
     _lock_windows_blocking,
+    _replace_file,
     create_fact_store,
     load_configured_facts,
 )
@@ -295,6 +296,84 @@ def test_windows_lock_does_not_hide_unexpected_errors(tmp_path):
                 locking_api=BrokenWindowsLock(),
                 retry_interval=0,
             )
+
+
+def _sharing_violation(winerror: int = 32) -> OSError:
+    exc = OSError(13, "The process cannot access the file")
+    exc.winerror = winerror  # type: ignore[attr-defined]
+    return exc
+
+
+def test_windows_replace_retries_transient_sharing_violation():
+    calls = []
+
+    def flaky_replace(src, dst):
+        calls.append((src, dst))
+        if len(calls) < 3:
+            raise _sharing_violation()
+
+    sleeps = []
+    _replace_file(
+        "tmp", "dst", replace=flaky_replace, sleep=sleeps.append, platform="win32"
+    )
+    assert len(calls) == 3
+    assert len(sleeps) == 2
+
+
+def test_windows_replace_gives_up_after_bounded_attempts():
+    import openjarvis.memory.store as store_module
+
+    calls = []
+
+    def locked_replace(src, dst):
+        calls.append(1)
+        raise _sharing_violation(5)
+
+    with pytest.raises(OSError):
+        _replace_file(
+            "tmp",
+            "dst",
+            replace=locked_replace,
+            sleep=lambda _s: None,
+            platform="win32",
+        )
+    assert len(calls) == store_module._WINDOWS_REPLACE_ATTEMPTS
+
+
+def test_windows_replace_does_not_retry_other_errors():
+    calls = []
+
+    def missing_source(src, dst):
+        calls.append(1)
+        raise FileNotFoundError(2, "missing")
+
+    with pytest.raises(FileNotFoundError):
+        _replace_file(
+            "tmp",
+            "dst",
+            replace=missing_source,
+            sleep=lambda _s: None,
+            platform="win32",
+        )
+    assert calls == [1]
+
+
+def test_posix_replace_does_not_retry():
+    calls = []
+
+    def locked_replace(src, dst):
+        calls.append(1)
+        raise _sharing_violation()
+
+    with pytest.raises(OSError):
+        _replace_file(
+            "tmp",
+            "dst",
+            replace=locked_replace,
+            sleep=lambda _s: None,
+            platform="linux",
+        )
+    assert calls == [1]
 
 
 def test_load_skips_malformed_lines(tmp_path):
