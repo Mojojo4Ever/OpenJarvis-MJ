@@ -6,8 +6,12 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from openjarvis.connectors.apple_calendar import (
     AppleCalendarConnector,
+    _format_day,
+    _format_time,
     _to_apple_ts,
 )
 from openjarvis.core.registry import ToolRegistry
@@ -122,7 +126,8 @@ def test_timezone_is_converted_before_display(tmp_path):
 
     document = list(AppleCalendarConnector(db_path=str(db)).sync())[0]
     local_start = start.astimezone(ZoneInfo("America/Los_Angeles"))
-    assert local_start.strftime("%-I:%M %p") in document.content
+    hour = local_start.hour % 12 or 12
+    assert f"{hour}:{local_start.minute:02d}" in document.content
     assert document.metadata["start"] == local_start.isoformat()
 
 
@@ -318,3 +323,17 @@ def test_calendar_tools_are_registered_and_executable(tmp_path, monkeypatch):
     search = ToolRegistry.get("calendar_search")().execute(query="Planning")
     assert upcoming.success and "Planning session" in upcoming.content
     assert search.success and "Planning session" in search.content
+
+
+@pytest.mark.parametrize(
+    ("dt", "day", "time"),
+    [
+        (datetime(2025, 12, 8, 9, 5), "Monday, December 8 2025", "9:05 AM"),
+        (datetime(2025, 12, 31, 0, 0), "Wednesday, December 31 2025", "12:00 AM"),
+        (datetime(2026, 1, 1, 12, 30), "Thursday, January 1 2026", "12:30 PM"),
+        (datetime(2026, 7, 4, 23, 59), "Saturday, July 4 2026", "11:59 PM"),
+    ],
+)
+def test_dates_are_formatted_without_padding(dt, day, time):
+    assert _format_day(dt) == day
+    assert _format_time(dt) == time
