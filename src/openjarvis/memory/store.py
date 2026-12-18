@@ -33,6 +33,16 @@ if sys.platform != "win32":
 _WINDOWS_LOCK_RETRY_SECONDS = 0.01
 _WINDOWS_LOCK_RETRY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
 _WINDOWS_LOCK_RETRY_WINERRORS = {33}  # ERROR_LOCK_VIOLATION
+# After a writer releases the cross-process lock, antivirus or the search
+# indexer can still hold the destination file open for a moment, and
+# os.replace() then fails. Retry those sharing errors for a bounded time
+# (about half a second) instead of dropping the write.
+_WINDOWS_REPLACE_RETRY_WINERRORS = {
+    5,  # ERROR_ACCESS_DENIED (file open without FILE_SHARE_DELETE)
+    32,  # ERROR_SHARING_VIOLATION
+    33,  # ERROR_LOCK_VIOLATION
+}
+_WINDOWS_REPLACE_ATTEMPTS = 50
 
 
 def _lock_windows_blocking(
@@ -70,6 +80,35 @@ def _unlock_windows(file_obj: Any, *, locking_api: Any | None = None) -> None:
 
     file_obj.seek(0)
     locking_api.locking(file_obj.fileno(), locking_api.LK_UNLCK, 1)
+
+
+def _replace_file(
+    src: str,
+    dst: Path,
+    *,
+    replace: Any = os.replace,
+    sleep: Any = time.sleep,
+    platform: str | None = None,
+) -> None:
+    """``os.replace`` that tolerates brief Windows sharing violations.
+
+    Retries at most ``_WINDOWS_REPLACE_ATTEMPTS`` times on Windows, then
+    raises the last error. Other platforms and other errors fail at once.
+    """
+    if (platform or sys.platform) != "win32":
+        replace(src, dst)
+        return
+    for attempt in range(1, _WINDOWS_REPLACE_ATTEMPTS + 1):
+        try:
+            replace(src, dst)
+            return
+        except OSError as exc:
+            retryable = (
+                getattr(exc, "winerror", None) in _WINDOWS_REPLACE_RETRY_WINERRORS
+            )
+            if not retryable or attempt == _WINDOWS_REPLACE_ATTEMPTS:
+                raise
+            sleep(_WINDOWS_LOCK_RETRY_SECONDS)
 
 
 def _default_fact_path() -> Path:
@@ -297,7 +336,7 @@ class LocalFactStore(FactStore):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
                 tmp_f.write(payload)
-            os.replace(tmp_name, self._path)
+            _replace_file(tmp_name, self._path)
         except BaseException:
             try:
                 os.unlink(tmp_name)
