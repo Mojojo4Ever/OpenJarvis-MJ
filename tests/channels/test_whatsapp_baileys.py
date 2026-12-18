@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 from io import StringIO
 from unittest.mock import MagicMock, patch
@@ -112,6 +113,57 @@ class TestConnectDisconnect:
         # Cleanup.
         ch._stop_event.set()
         ch._process = None
+
+    @staticmethod
+    def _which(available):
+        return lambda name: available.get(name)
+
+    def test_npm_install_uses_resolved_path(self, tmp_path):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+        (tmp_path / "dist").mkdir()
+        (tmp_path / "dist" / "bridge.js").write_text("// bridge")
+        npm = str(tmp_path / "npm.cmd")
+        which = self._which({"node": "/x/node", "npm": npm})
+        with (
+            patch("shutil.which", side_effect=which),
+            patch("subprocess.run") as run,
+        ):
+            ch._ensure_bridge()
+        assert run.call_args.args[0] == [npm, "install", "--production"]
+        assert run.call_args.kwargs["timeout"] > 0
+
+    def test_connect_sets_error_when_npm_missing(self, tmp_path):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+        which = self._which({"node": "/x/node"})
+        with (
+            patch("shutil.which", side_effect=which),
+            patch("subprocess.run") as run,
+        ):
+            ch.connect()
+        run.assert_not_called()
+        assert ch.status() == ChannelStatus.ERROR
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            subprocess.CalledProcessError(1, ["npm"], stderr=b"ERR! network"),
+            subprocess.TimeoutExpired(["npm"], 600),
+            OSError("cannot execute"),
+        ],
+        ids=["nonzero", "timeout", "oserror"],
+    )
+    def test_connect_sets_error_when_npm_install_fails(self, tmp_path, failure):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+        which = self._which({"node": "/x/node", "npm": "/x/npm"})
+        with (
+            patch("shutil.which", side_effect=which),
+            patch("subprocess.run", side_effect=failure),
+        ):
+            ch.connect()
+        assert ch.status() == ChannelStatus.ERROR
 
     def test_connect_sets_error_when_node_missing(self):
         ch = WhatsAppBaileysChannel()

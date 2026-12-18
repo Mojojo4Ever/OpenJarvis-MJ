@@ -40,6 +40,7 @@ if not _BRIDGE_SRC.exists():
 
 # Default runtime directory (npm install + auth state).
 _DEFAULT_RUNTIME_DIR = get_config_dir() / "whatsapp_baileys_bridge"
+_NPM_INSTALL_TIMEOUT_SECONDS = 600
 
 
 @ChannelRegistry.register("whatsapp_baileys")
@@ -94,7 +95,8 @@ class WhatsAppBaileysChannel(BaseChannel):
         Raises
         ------
         RuntimeError
-            If ``node`` is not found on ``PATH``.
+            If ``node`` or ``npm`` is not found on ``PATH``, or if
+            ``npm install`` fails.
         """
         if shutil.which("node") is None:
             raise RuntimeError(
@@ -125,12 +127,30 @@ class WhatsAppBaileysChannel(BaseChannel):
         node_modules = runtime / "node_modules"
         if not node_modules.exists():
             logger.info("Running npm install in %s", runtime)
-            subprocess.run(
-                ["npm", "install", "--production"],
-                cwd=str(runtime),
-                check=True,
-                capture_output=True,
-            )
+            # Resolve npm explicitly: on Windows it is ``npm.cmd``, which
+            # CreateProcess does not find from the bare name "npm".
+            npm = shutil.which("npm")
+            if npm is None:
+                raise RuntimeError(
+                    "npm is required to install the WhatsApp bridge but was "
+                    "not found on PATH.  Install Node.js 22+ and try again."
+                )
+            try:
+                subprocess.run(
+                    [npm, "install", "--production"],
+                    cwd=str(runtime),
+                    check=True,
+                    capture_output=True,
+                    timeout=_NPM_INSTALL_TIMEOUT_SECONDS,
+                )
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or b"").decode("utf-8", "replace").strip()
+                raise RuntimeError(
+                    f"npm install failed in {runtime} (exit {exc.returncode}): "
+                    f"{detail[-500:]}"
+                ) from exc
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(f"npm install failed in {runtime}: {exc}") from exc
 
         bridge_js = runtime / "dist" / "bridge.js"
         if not bridge_js.exists():
@@ -160,8 +180,9 @@ class WhatsAppBaileysChannel(BaseChannel):
 
         try:
             self._stop_event.clear()
+            node = shutil.which("node") or "node"
             self._process = subprocess.Popen(
-                ["node", str(bridge_js), "--auth-dir", auth],
+                [node, str(bridge_js), "--auth-dir", auth],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
