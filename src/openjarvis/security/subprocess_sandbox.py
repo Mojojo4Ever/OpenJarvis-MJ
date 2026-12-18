@@ -6,8 +6,9 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,22 @@ _SAFE_ENV_VARS = frozenset(
         "TZ",
     }
 )
+
+# Windows programs (including cmd.exe and Python itself) need these to start
+# reliably. None of them carry secrets.
+_SAFE_ENV_VARS_WINDOWS = frozenset(
+    {
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    }
+)
+
+# Upper bound on how long cleanup after a timeout may take, per step.
+_KILL_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(slots=True)
@@ -50,6 +67,8 @@ def build_safe_env(
     """
     env: Dict[str, str] = {}
     allowed = _SAFE_ENV_VARS | frozenset(passthrough or [])
+    if sys.platform == "win32":
+        allowed |= _SAFE_ENV_VARS_WINDOWS
     for key in allowed:
         val = os.environ.get(key)
         if val is not None:
@@ -59,8 +78,43 @@ def build_safe_env(
     return env
 
 
+def _taskkill_path() -> str:
+    """Return the absolute path to taskkill.exe so PATH cannot shadow it."""
+    system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+    return os.path.join(system_root, "System32", "taskkill.exe")
+
+
+def _kill_process_tree_windows(pid: int) -> None:
+    """Kill *pid* and its descendants on Windows (best effort, bounded)."""
+    try:
+        completed = subprocess.run(
+            [_taskkill_path(), "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_KILL_TIMEOUT_SECONDS,
+        )
+        if completed.returncode == 0:
+            return
+        logger.debug(
+            "taskkill could not terminate process %d: %s",
+            pid,
+            (completed.stderr or completed.stdout).strip(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("taskkill failed for process %d: %s", pid, exc)
+    # Fall back to terminating the root process alone (TerminateProcess).
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError as exc:
+        logger.debug("Failed to terminate process %d: %s", pid, exc)
+
+
 def kill_process_tree(pid: int) -> None:
     """Kill a process and all its children (best effort)."""
+    if sys.platform == "win32":
+        _kill_process_tree_windows(pid)
+        return
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
     except (OSError, ProcessLookupError) as exc:
@@ -91,6 +145,14 @@ def run_sandboxed(
     env = build_safe_env(passthrough=env_passthrough, extra=env_extra)
     cwd = working_dir if working_dir and os.path.isdir(working_dir) else None
 
+    # Start the command in its own process group so a timeout can kill the
+    # whole tree. ``preexec_fn`` does not exist on Windows.
+    group_kwargs: Dict[str, Any] = {}
+    if sys.platform == "win32":
+        group_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        group_kwargs["preexec_fn"] = os.setsid
+
     result = SandboxResult()
     try:
         proc = subprocess.Popen(
@@ -102,7 +164,7 @@ def run_sandboxed(
             text=True,
             env=env,
             cwd=cwd,
-            preexec_fn=os.setsid,  # New process group
+            **group_kwargs,
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
@@ -111,9 +173,9 @@ def run_sandboxed(
             result.returncode = proc.returncode
         except subprocess.TimeoutExpired:
             kill_process_tree(proc.pid)
-            proc.wait(timeout=5)
+            _reap_after_kill(proc)
             result.timed_out = True
-            result.killed = True
+            result.killed = proc.poll() is not None
             result.returncode = -1
             result.stdout = "(timed out)"
             result.stderr = ""
@@ -122,6 +184,21 @@ def run_sandboxed(
         result.returncode = -1
 
     return result
+
+
+def _reap_after_kill(proc: subprocess.Popen) -> None:  # type: ignore[type-arg]
+    """Wait a bounded time for a killed process; never raise on timeout."""
+    try:
+        proc.communicate(timeout=_KILL_TIMEOUT_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    # The tree kill did not finish the root process: kill it directly.
+    try:
+        proc.kill()
+        proc.communicate(timeout=_KILL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Process %d did not exit after being killed: %s", proc.pid, exc)
 
 
 __all__ = ["SandboxResult", "build_safe_env", "kill_process_tree", "run_sandboxed"]
