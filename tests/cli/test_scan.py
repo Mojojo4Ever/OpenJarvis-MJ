@@ -7,7 +7,28 @@ import sys
 from subprocess import CompletedProcess
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from openjarvis.cli import scan_cmd
 from openjarvis.cli.scan_cmd import PrivacyScanner, ScanResult
+
+
+@pytest.fixture
+def posix_platform(monkeypatch):
+    """Exercise the pgrep code path regardless of the host OS."""
+    monkeypatch.setattr(scan_cmd.sys, "platform", "linux")
+
+
+@pytest.fixture
+def windows_platform(monkeypatch):
+    """Exercise the tasklist code path regardless of the host OS."""
+    monkeypatch.setattr(scan_cmd.sys, "platform", "win32")
+
+
+def _tasklist(*images: str) -> CompletedProcess:
+    rows = "\n".join(f'"{image}","1234","Console","1","10,000 K"' for image in images)
+    return CompletedProcess([], 0, stdout=rows, stderr="")
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -107,6 +128,7 @@ class TestMDM:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("posix_platform")
 class TestCloudSync:
     def test_no_agents(self) -> None:
         """pgrep returns non-zero → no sync agents running."""
@@ -206,6 +228,7 @@ class TestLUKS:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("posix_platform")
 class TestScreenRecording:
     def test_none_running(self) -> None:
         """No screen-recording processes -> ok."""
@@ -240,20 +263,39 @@ class TestPlatformFiltering:
     def test_run_all_filters_to_current_platform(self) -> None:
         """run_all() returns only current-platform + 'all' checks."""
         scanner = PrivacyScanner()
-        current_plat = "darwin" if sys.platform == "darwin" else "linux"
-        other_plat = "linux" if current_plat == "darwin" else "darwin"
+        current_plat = scan_cmd._current_platform()
 
         with patch.object(scanner, "_get_all_checks") as mock_get:
-            darwin_ck = MagicMock(return_value=ScanResult("d", "ok", "msg", "darwin"))
-            linux_ck = MagicMock(return_value=ScanResult("l", "ok", "msg", "linux"))
-            all_ck = MagicMock(return_value=ScanResult("a", "ok", "msg", "all"))
-
-            mock_get.return_value = [darwin_ck, linux_ck, all_ck]
+            mock_get.return_value = [
+                MagicMock(return_value=ScanResult(plat, "ok", "msg", plat))
+                for plat in ("darwin", "linux", "win32", "all")
+            ]
             results = scanner.run_all()
 
-        result_platforms = {r.platform for r in results}
-        assert other_plat not in result_platforms
-        assert "all" in result_platforms or current_plat in result_platforms
+        assert {r.platform for r in results} == {current_plat, "all"}
+
+    @pytest.mark.parametrize(
+        ("platform", "expected"),
+        [
+            ("darwin", "darwin"),
+            ("win32", "win32"),
+            ("linux", "linux"),
+            ("freebsd14", "linux"),
+        ],
+    )
+    def test_current_platform(self, monkeypatch, platform, expected) -> None:
+        monkeypatch.setattr(scan_cmd.sys, "platform", platform)
+        assert scan_cmd._current_platform() == expected
+
+    def test_run_all_on_windows_drops_linux_checks(self, windows_platform) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_get_all_checks") as mock_get:
+            mock_get.return_value = [
+                MagicMock(return_value=ScanResult("LUKS", "fail", "msg", "linux")),
+                MagicMock(return_value=ScanResult("Cloud", "ok", "msg", "all")),
+            ]
+            results = scanner.run_all()
+        assert [r.name for r in results] == ["Cloud"]
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +303,7 @@ class TestPlatformFiltering:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("posix_platform")
 class TestRemoteAccess:
     """Tests for check_remote_access (Linux)."""
 
@@ -337,6 +380,103 @@ class TestRunQuick:
         assert "Network Exposure" not in names
         assert "Screen Recording" not in names
 
+    def test_run_quick_on_windows_skips_luks(self, windows_platform) -> None:
+        scanner = PrivacyScanner()
+        with (
+            patch.object(scanner, "check_luks") as luks,
+            patch.object(scanner, "check_filevault") as fv,
+            patch.object(scanner, "check_cloud_sync_agents") as cs,
+        ):
+            cs.return_value = ScanResult("Cloud", "ok", "ok", "all")
+            results = scanner.run_quick()
+        luks.assert_not_called()
+        fv.assert_not_called()
+        assert [r.name for r in results] == ["Cloud"]
+
+
+# ---------------------------------------------------------------------------
+# Process probes: Windows tasklist and unavailable tools
+# ---------------------------------------------------------------------------
+
+
+class TestWindowsProcessProbe:
+    def test_no_agents(self, windows_platform) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_run", return_value=_tasklist("explorer.exe")):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "ok"
+
+    def test_onedrive_running(self, windows_platform) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_run", return_value=_tasklist("OneDrive.exe")):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "warn"
+        assert "OneDrive" in result.message
+
+    def test_alias_image_name(self, windows_platform) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_run", return_value=_tasklist("GoogleDriveFS.exe")):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "warn"
+        assert "Google Drive" in result.message
+
+    def test_uses_absolute_tasklist_path(self, windows_platform, monkeypatch) -> None:
+        monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_run", return_value=_tasklist()) as run:
+            scanner.check_cloud_sync_agents()
+        assert run.call_args.args[0][0].lower().endswith("tasklist.exe")
+        assert run.call_args.args[0][0].lower().startswith("c:\\windows")
+
+    @pytest.mark.parametrize(
+        "failure",
+        [FileNotFoundError(), CompletedProcess([], 1, stdout="", stderr="denied")],
+        ids=["missing", "nonzero"],
+    )
+    def test_tasklist_unavailable_is_reported(self, windows_platform, failure) -> None:
+        scanner = PrivacyScanner()
+        kwargs = (
+            {"side_effect": failure}
+            if isinstance(failure, BaseException)
+            else {"return_value": failure}
+        )
+        with patch.object(scanner, "_run", **kwargs):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "warn"
+        assert "Could not check" in result.message
+
+
+@pytest.mark.usefixtures("posix_platform")
+class TestUnavailablePgrep:
+    def test_missing_pgrep_is_reported_not_ok(self) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(scanner, "_run", side_effect=FileNotFoundError):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "warn"
+        assert "pgrep" in result.message
+
+    def test_pgrep_error_exit_is_reported_not_ok(self) -> None:
+        scanner = PrivacyScanner()
+        with patch.object(
+            scanner, "_run", return_value=CompletedProcess([], 3, stdout="", stderr="")
+        ):
+            result = scanner.check_remote_access()
+        assert result.status == "warn"
+        assert "Could not check" in result.message
+
+    def test_match_wins_over_a_failed_probe(self) -> None:
+        scanner = PrivacyScanner()
+
+        def side_effect(cmd):
+            if cmd[-1] == "OneDrive":
+                return CompletedProcess(cmd, 0, stdout="1", stderr="")
+            return CompletedProcess(cmd, 3, stdout="", stderr="")
+
+        with patch.object(scanner, "_run", side_effect=side_effect):
+            result = scanner.check_cloud_sync_agents()
+        assert result.status == "warn"
+        assert "OneDrive" in result.message
+
 
 # ---------------------------------------------------------------------------
 # TestDNS
@@ -404,6 +544,7 @@ class TestDNS:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("posix_platform")
 class TestExpandedRemoteAccess:
     """Verify expanded remote-access process list."""
 

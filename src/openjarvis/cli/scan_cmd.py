@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import subprocess
@@ -45,6 +46,29 @@ _REMOTE_ACCESS_PROCS = [
     "ZeroTier",
 ]
 
+# Windows image names (without ``.exe``) for processes whose Windows binary is
+# named differently from the POSIX process name above.
+_WINDOWS_IMAGE_ALIASES = {
+    "Google Drive": ["GoogleDriveFS"],
+    "iCloudDrive": ["iCloudDrive", "iCloudServices"],
+    "vncserver": ["vncserver", "winvnc", "tvnserver"],
+    "tailscaled": ["tailscaled", "tailscale-ipn"],
+    "ZeroTier": ["zerotier-one_x64", "zerotier-one_x86", "zerotier_desktop_ui"],
+}
+
+
+def _current_platform() -> str:
+    """Return the scan platform key: ``darwin``, ``win32`` or ``linux``."""
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform == "win32":
+        return "win32"
+    return "linux"
+
+
+class _ProbeUnavailable(Exception):
+    """The command used to inspect running processes could not be used."""
+
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -58,7 +82,7 @@ class ScanResult:
     name: str
     status: str  # "ok" | "warn" | "fail" | "skip"
     message: str
-    platform: str  # "darwin" | "linux" | "all"
+    platform: str  # "darwin" | "linux" | "win32" | "all"
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +246,54 @@ class PrivacyScanner:
                 platform="linux",
             )
 
+    def _running_windows_images(self) -> set[str]:
+        """Return lower-case image names (without ``.exe``) of running processes."""
+        system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
+        tasklist = os.path.join(system_root, "System32", "tasklist.exe")
+        try:
+            proc = self._run([tasklist, "/FO", "CSV", "/NH"])
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _ProbeUnavailable("tasklist") from exc
+        if proc.returncode != 0:
+            raise _ProbeUnavailable("tasklist")
+        images: set[str] = set()
+        for row in csv.reader(proc.stdout.splitlines()):
+            if row:
+                image = row[0].strip().lower()
+                images.add(image[:-4] if image.endswith(".exe") else image)
+        return images
+
+    def _find_running_process(self, names: list[str]) -> str | None:
+        """Return the first of *names* that is running, or ``None``.
+
+        Raises ``_ProbeUnavailable`` when running processes cannot be listed,
+        so callers never mistake a failed probe for "nothing is running".
+        """
+        if sys.platform == "win32":
+            running = self._running_windows_images()
+            for name in names:
+                images = _WINDOWS_IMAGE_ALIASES.get(name, [name])
+                if any(image.lower() in running for image in images):
+                    return name
+            return None
+
+        unchecked = False
+        for name in names:
+            try:
+                proc = self._run(["pgrep", "-x", name])
+            except FileNotFoundError as exc:
+                raise _ProbeUnavailable("pgrep") from exc
+            except (OSError, subprocess.SubprocessError):
+                unchecked = True
+                continue
+            if proc.returncode == 0:
+                return name
+            if proc.returncode != 1:  # 2 = usage error, 3 = fatal error
+                unchecked = True
+        if unchecked:
+            raise _ProbeUnavailable("pgrep")
+        return None
+
     def _check_processes(
         self,
         names: list[str],
@@ -229,33 +301,33 @@ class PrivacyScanner:
         warn_msg: str,
         platform: str,
     ) -> ScanResult:
-        """Shared helper: pgrep for any of the given process names."""
+        """Shared helper: warn if any of the given processes is running."""
         try:
-            for name in names:
-                try:
-                    proc = self._run(["pgrep", "-x", name])
-                    if proc.returncode == 0:
-                        return ScanResult(
-                            name=check_name,
-                            status="warn",
-                            message=warn_msg.format(name=name),
-                            platform=platform,
-                        )
-                except Exception:
-                    continue
+            found = self._find_running_process(names)
+        except _ProbeUnavailable as exc:
+            # Say so instead of reporting "ok": the check did not run.
             return ScanResult(
                 name=check_name,
-                status="ok",
-                message=f"No {check_name.lower()} processes detected.",
+                status="warn",
+                message=(
+                    f"Could not check for {check_name.lower()} processes "
+                    f"({exc} failed or is not available)."
+                ),
                 platform=platform,
             )
-        except Exception:
+        if found is not None:
             return ScanResult(
                 name=check_name,
-                status="skip",
-                message="pgrep not available.",
+                status="warn",
+                message=warn_msg.format(name=found),
                 platform=platform,
             )
+        return ScanResult(
+            name=check_name,
+            status="ok",
+            message=f"No {check_name.lower()} processes detected.",
+            platform=platform,
+        )
 
     def check_cloud_sync_agents(self) -> ScanResult:
         """Check for running cloud-sync agent processes."""
@@ -411,7 +483,7 @@ class PrivacyScanner:
 
     def run_all(self) -> list[ScanResult]:
         """Run all checks, filter to the current platform, hide 'skip' results."""
-        current_plat = "darwin" if sys.platform == "darwin" else "linux"
+        current_plat = _current_platform()
         results: list[ScanResult] = []
         for check_fn in self._get_all_checks():
             result = check_fn()
@@ -424,12 +496,16 @@ class PrivacyScanner:
 
     def run_quick(self) -> list[ScanResult]:
         """Run only critical checks: disk encryption + cloud sync agents."""
-        current_plat = "darwin" if sys.platform == "darwin" else "linux"
+        current_plat = _current_platform()
         quick_checks: list[Callable[[], ScanResult]]
         if current_plat == "darwin":
             quick_checks = [self.check_filevault, self.check_cloud_sync_agents]
-        else:
+        elif current_plat == "linux":
             quick_checks = [self.check_luks, self.check_cloud_sync_agents]
+        else:
+            # No disk-encryption check exists for Windows yet; the Linux LUKS
+            # check would report a misleading failure there.
+            quick_checks = [self.check_cloud_sync_agents]
         results = []
         for check_fn in quick_checks:
             result = check_fn()
